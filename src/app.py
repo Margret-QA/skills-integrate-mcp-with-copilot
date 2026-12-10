@@ -5,14 +5,20 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import RedirectResponse
+import json
 import os
+import secrets
 from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.responses import RedirectResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.staticfiles import StaticFiles
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+
+teacher_security = HTTPBasic(auto_error=False)
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
@@ -78,6 +84,69 @@ activities = {
 }
 
 
+def require_teacher(
+    credentials: HTTPBasicCredentials | None = Depends(teacher_security),
+) -> str:
+    """Authenticate a teacher against credentials supplied by the environment."""
+    raw_credentials = os.environ.get("TEACHER_CREDENTIALS")
+    if not raw_credentials:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher authentication is not configured",
+        )
+
+    try:
+        configured_credentials = json.loads(raw_credentials)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher authentication is misconfigured",
+        ) from exc
+
+    if (
+        not isinstance(configured_credentials, dict)
+        or not configured_credentials
+        or any(
+            not isinstance(username, str)
+            or not username
+            or not isinstance(password, str)
+            or not password
+            for username, password in configured_credentials.items()
+        )
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher authentication is misconfigured",
+        )
+
+    if credentials is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Teacher sign-in required",
+        )
+
+    authenticated_username = None
+    for username, password in configured_credentials.items():
+        username_matches = secrets.compare_digest(
+            credentials.username.encode("utf-8"),
+            username.encode("utf-8"),
+        )
+        password_matches = secrets.compare_digest(
+            credentials.password.encode("utf-8"),
+            password.encode("utf-8"),
+        )
+        if username_matches & password_matches:
+            authenticated_username = username
+
+    if authenticated_username is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid teacher credentials",
+        )
+
+    return authenticated_username
+
+
 @app.get("/")
 def root():
     return RedirectResponse(url="/static/index.html")
@@ -88,8 +157,17 @@ def get_activities():
     return activities
 
 
+@app.post("/auth/login")
+def teacher_login(username: str = Depends(require_teacher)):
+    return {"message": f"Signed in as {username}", "username": username}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    _teacher: str = Depends(require_teacher),
+):
     """Sign up a student for an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -111,7 +189,11 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    _teacher: str = Depends(require_teacher),
+):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
